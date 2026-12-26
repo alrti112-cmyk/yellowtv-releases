@@ -431,10 +431,15 @@
   let retries = 0;
   let retryAt = 0;
   let lastLen = 0;
+  let textAt = 0;
   const retryIfBroken = () => {
+    // reading the page's text makes the browser lay it out: never while a video plays, and not often (weak TV boxes)
+    if (Date.now() - textAt < 2000) return;
+    if ([...document.querySelectorAll('video')].some((v) => !v.paused && !v.ended && v.readyState >= 3)) return;
+    textAt = Date.now();
     const txt = document.body && document.body.innerText || '';
     // "재생 시간이 만료되었습니다. 페이지를 새로고침해 주세요.": the site's play address ran out, only a new page gets a new one
-    if (/만료[\s\S]{0,30}새로\s*고침/.test(txt) && (back || lastGood > 5) && ![...document.querySelectorAll('video')].some((v) => !v.paused && v.readyState >= 3)) {
+    if (/만료[\s\S]{0,30}새로\s*고침/.test(txt) && (back || lastGood > 5)) {
       if (Date.now() - retryAt < 25000) return;
       retryAt = Date.now();
       reload(back ? back.stop : lastGood, back ? back.d : lastLen);
