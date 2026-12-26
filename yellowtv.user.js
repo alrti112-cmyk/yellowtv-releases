@@ -430,9 +430,17 @@
   let resumeUntil = 0;
   let retries = 0;
   let retryAt = 0;
+  let lastLen = 0;
   const retryIfBroken = () => {
-    if (Date.now() - retryAt < 6000 || retries >= 8) return;
     const txt = document.body && document.body.innerText || '';
+    // "재생 시간이 만료되었습니다. 페이지를 새로고침해 주세요.": the site's play address ran out, only a new page gets a new one
+    if (/만료[\s\S]{0,30}새로\s*고침/.test(txt) && (back || lastGood > 5) && ![...document.querySelectorAll('video')].some((v) => !v.paused && v.readyState >= 3)) {
+      if (Date.now() - retryAt < 25000) return;
+      retryAt = Date.now();
+      reload(back ? back.stop : lastGood, back ? back.d : lastLen);
+      return;
+    }
+    if (Date.now() - retryAt < 6000 || retries >= 8) return;
     if (txt.indexOf('불러오지 못했') < 0) return;
     const btn = [...document.querySelectorAll('button,a,[role=button],div,span')].find((e) => {
       const t = (e.textContent || '').trim();
@@ -464,42 +472,65 @@
   } catch (_) { /* old engine */ }
 
   // ---- loading the player anew, and going on where it stopped ----
+  // The site's play address is only good for a while, and the player's frame keeps the old one: the WHOLE page is loaded
+  // anew. The top page keeps the note too, because the new player frame may come from another host.
   const KEY = '__ytvResume';
-  const saved = () => { try { return JSON.parse(sessionStorage.getItem(KEY)); } catch (_) { return null; } };
-  const save = (o) => { try { sessionStorage.setItem(KEY, JSON.stringify(o)); return !!saved(); } catch (_) { return false; } };
-  let back = saved();
-  if (back && (back.done || Date.now() - back.at > 180000)) back = null;
-  let backFs = !!(back && back.fs);
-  const reload = (v, t) => {   // -> false: gave up
-    const old = saved();
-    const again = old && Date.now() - old.at < 180000 && Math.abs(old.stop - t) < 20 ? old.n : 0;
+  const TOP = window === window.top;
+  const FRESH = 180000;
+  const read = () => { try { return JSON.parse(sessionStorage.getItem(KEY)); } catch (_) { return null; } };
+  const write = (o) => { try { sessionStorage.setItem(KEY, JSON.stringify(o)); } catch (_) { /* no storage in this frame */ } };
+  const usable = (o) => !!o && typeof o.t === 'number' && typeof o.d === 'number' && Date.now() - o.at < FRESH;
+  let note = read();
+  let back = null;
+  let backFs = false;
+  const adopt = (o) => { note = o; if (!o.done) { back = o; backFs = !!o.fs; } };
+  if (usable(note)) adopt(note); else note = null;
+  // Not location.reload(): Firefox then opens the frames inside with their OLD address again (the expired one).
+  // Opening the page's own address does not, but may take the page from the cache, so fetch a new copy into it first.
+  const openAnew = () => {
+    const url = location.href.split('#')[0];
+    let gone = false;
+    const go = () => { if (!gone) { gone = true; location.replace(url); } };
+    setTimeout(go, 6000);
+    try {
+      const f = typeof content !== 'undefined' && content && content.fetch ? content.fetch.bind(content) : window.fetch.bind(window);   // the page's own fetch (same cache)
+      f(url, { cache: 'reload', credentials: 'include' }).then((x) => x.text()).then(go, go);
+    } catch (_) { go(); }
+  };
+  const topReload = (o) => {
+    write(o);
+    let last = 0;
+    try { last = +sessionStorage.getItem(KEY + 'Top') || 0; sessionStorage.setItem(KEY + 'Top', String(Date.now())); } catch (_) { return; }
+    if (Date.now() - last > 10000) openAnew();
+  };
+  const reload = (t, d) => {   // -> false: gave up
+    const again = usable(note) && Math.abs(note.stop - t) < 20 ? note.n : 0;
     if (again >= 3) return false;
     // third time at the same spot: that piece itself is missing, go on behind it
-    const o = { stop: t, t: again === 2 ? t + 12 : Math.max(0, t - 1), d: v.duration, n: again + 1, at: Date.now(), fs: backFs || !!document.fullscreenElement };
-    if (!save(o)) return false;   // no place to remember the position: do not lose it
+    const o = { stop: t, t: again === 2 ? t + 12 : Math.max(0, t - 1), d: d, n: again + 1, at: Date.now(), fs: backFs || !!document.fullscreenElement };
+    note = o; write(o);
     toast('영상을 새로 불러와서 이어 틀게요 (' + o.n + '/3)');
     log('reload ' + o.n + ' at ' + num(t));
-    setTimeout(() => {
-      // first only the player's own frame; if that did not help, the whole page (it may hold the expired address)
-      if (again >= 1 && window !== window.top) window.top.postMessage({ __ytvReload: 1 }, '*'); else location.reload();
-    }, 700);
+    setTimeout(() => { if (TOP) topReload(o); else window.top.postMessage({ __ytvReload: o }, '*'); }, 700);
     return true;
   };
-  if (window === window.top) {
-    window.addEventListener('message', (e) => {
-      if (!e.data || e.data.__ytvReload !== 1 || e.source === window) return;
-      let last = 0;
-      try { last = +sessionStorage.getItem(KEY + 'Top') || 0; sessionStorage.setItem(KEY + 'Top', String(Date.now())); } catch (_) { return; }
-      if (Date.now() - last > 20000) location.reload();
-    });
-  }
+  window.addEventListener('message', (e) => {
+    const m = e.data;
+    if (!m || typeof m !== 'object' || e.source === window) return;
+    if (TOP) {
+      if (usable(m.__ytvReload)) topReload(m.__ytvReload);
+      else if (m.__ytvWant && usable(read()) && !read().done && e.source) e.source.postMessage({ __ytvBack: read() }, '*');
+      else if (m.__ytvDone && read()) write(Object.assign(read(), { done: 1 }));
+    } else if (m.__ytvBack && e.source === window.top && usable(m.__ytvBack) && (!note || note.at < m.__ytvBack.at)) adopt(m.__ytvBack);
+  });
+  if (!TOP) { try { window.top.postMessage({ __ytvWant: 1 }, '*'); } catch (_) { /* gone */ } }
   const goBack = (now) => {
-    if (now - back.at > 180000) { back = null; return; }
+    if (now - back.at > FRESH) { back = null; return; }
     for (const v of document.querySelectorAll('video')) {
       if (v.readyState < 1 || !(Math.abs(v.duration - back.d) < 3)) continue;   // not loaded yet, or an ad
       if (Math.abs(v.currentTime - back.t) > 5) v.currentTime = back.t;
-      const o = back; back = null;
-      save(Object.assign(saved() || o, { done: 1 }));
+      back = null; note.done = 1; write(note);
+      if (!TOP) window.top.postMessage({ __ytvDone: 1 }, '*');
       play(v);
       const ask = () => {
         let shown = 0;
@@ -604,7 +635,7 @@
     // Jumping far away makes it drop that download; coming back makes it ask for the piece anew.
     const idle = now - Math.max(w.moved, w.grew, w.acted);
     if (w.asks && !w.gaveUp && isFinite(v.duration) && idle >= RELOAD_MS) {
-      if (reload(v, t)) { w.jumping = now + 15000; return; }
+      if (reload(t, v.duration)) { w.jumping = now + 15000; return; }
       w.gaveUp = true;
       tell(v, t, a, '새로 불러와도 이 부분이 안 와요');
     }
@@ -632,7 +663,7 @@
           try { v.currentTime = resumeAt; } catch (_) { /* not seekable yet */ }
           resumeAt = 0;
         }
-        if (!v.paused && v.currentTime > 5) { lastGood = v.currentTime; if (retries && v.currentTime > 10) retries = 0; }
+        if (!v.paused && v.currentTime > 5) { lastGood = v.currentTime; lastLen = v.duration; if (retries && v.currentTime > 10) retries = 0; }
       }
       try { check(v, w, now); } catch (_) { /* gone */ }
     }
