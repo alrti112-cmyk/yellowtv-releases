@@ -446,14 +446,84 @@
   };
   // ---- freeze handling: what to do depends on WHY it froze ----
   //  data is there but it does not move -> the player/decoder is stuck: nudge, replay, then step over the spot
-  //  no data ahead                      -> the network: wait; when nothing arrives for long, make the player ask again
+  //  no data ahead                      -> wait; when nothing arrives for long, make the player ask again; when that
+  //                                        does not help (player gave up / address expired) load the player anew
   //  the network keeps running dry      -> collect a reserve once instead of stopping every few seconds
   const STUCK_MS = 2500;        // data ahead, not moving
   const GAP_MS = 3500;          // between two attempts, so one can take effect
   const ASK_AGAIN_MS = 7000;    // no new data: doubles every time (asking again restarts the piece being downloaded)
   const RESERVE = 10;           // seconds to collect
   const RESERVE_MAX_MS = 25000;
+  const RELOAD_MS = 8000;       // asked again and still nothing
   const num = (x) => x.toFixed(1);
+  const toast = (m) => { if (window.__ytvToast) window.__ytvToast(m); };
+  // downloads finished since the picture stopped: 0 = the player is not getting (or not asking for) anything at all
+  let doneAt = null;   // stays null where the browser does not tell
+  try {
+    new PerformanceObserver((l) => { const n = l.getEntries().length; doneAt = (doneAt || []).concat(Array(n).fill(Date.now())).slice(-50); }).observe({ entryTypes: ['resource'] });
+  } catch (_) { /* old engine */ }
+
+  // ---- loading the player anew, and going on where it stopped ----
+  const KEY = '__ytvResume';
+  const saved = () => { try { return JSON.parse(sessionStorage.getItem(KEY)); } catch (_) { return null; } };
+  const save = (o) => { try { sessionStorage.setItem(KEY, JSON.stringify(o)); return !!saved(); } catch (_) { return false; } };
+  let back = saved();
+  if (back && (back.done || Date.now() - back.at > 180000)) back = null;
+  let backFs = !!(back && back.fs);
+  const reload = (v, t) => {   // -> false: gave up
+    const old = saved();
+    const again = old && Date.now() - old.at < 180000 && Math.abs(old.stop - t) < 20 ? old.n : 0;
+    if (again >= 3) return false;
+    // third time at the same spot: that piece itself is missing, go on behind it
+    const o = { stop: t, t: again === 2 ? t + 12 : Math.max(0, t - 1), d: v.duration, n: again + 1, at: Date.now(), fs: backFs || !!document.fullscreenElement };
+    if (!save(o)) return false;   // no place to remember the position: do not lose it
+    toast('영상을 새로 불러와서 이어 틀게요 (' + o.n + '/3)');
+    log('reload ' + o.n + ' at ' + num(t));
+    setTimeout(() => {
+      // first only the player's own frame; if that did not help, the whole page (it may hold the expired address)
+      if (again >= 1 && window !== window.top) window.top.postMessage({ __ytvReload: 1 }, '*'); else location.reload();
+    }, 700);
+    return true;
+  };
+  if (window === window.top) {
+    window.addEventListener('message', (e) => {
+      if (!e.data || e.data.__ytvReload !== 1 || e.source === window) return;
+      let last = 0;
+      try { last = +sessionStorage.getItem(KEY + 'Top') || 0; sessionStorage.setItem(KEY + 'Top', String(Date.now())); } catch (_) { return; }
+      if (Date.now() - last > 20000) location.reload();
+    });
+  }
+  const goBack = (now) => {
+    if (now - back.at > 180000) { back = null; return; }
+    for (const v of document.querySelectorAll('video')) {
+      if (v.readyState < 1 || !(Math.abs(v.duration - back.d) < 3)) continue;   // not loaded yet, or an ad
+      if (Math.abs(v.currentTime - back.t) > 5) v.currentTime = back.t;
+      const o = back; back = null;
+      save(Object.assign(saved() || o, { done: 1 }));
+      play(v);
+      const ask = () => {
+        let shown = 0;
+        const remind = setInterval(() => {   // a note fades after ~2 s: keep it up for a while
+          if (++shown > 10) { clearInterval(remind); return; }
+          toast(v.paused ? '화면을 한 번 누르면 이어서 나와요' : '화면을 한 번 누르면 전체화면으로 돌아가요');
+        }, 1000);
+        const tap = (e) => {   // a real tap may start sound and fullscreen; the player must not take it as "pause"
+          const r = v.getBoundingClientRect();
+          if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) return;
+          document.removeEventListener('click', tap, true); clearInterval(remind);
+          if (!v.paused && !backFs) return;
+          e.preventDefault(); e.stopImmediatePropagation();
+          play(v);
+          if (backFs && window.__ytvFullscreen) window.__ytvFullscreen(v);
+          backFs = false;
+        };
+        document.addEventListener('click', tap, true);
+        setTimeout(() => { document.removeEventListener('click', tap, true); backFs = false; }, 60000);
+      };
+      setTimeout(() => { if (v.paused || backFs) ask(); }, 1200);   // sound without a tap may be refused
+      return;
+    }
+  };
   const aheadOf = (v, t) => {
     for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= t + 0.1 && v.buffered.end(i) > t) return v.buffered.end(i) - t;
     return 0;
@@ -467,12 +537,12 @@
     log('video FROZEN at ' + num(t) + ' ahead=' + num(a) + ' ready=' + v.readyState + ': ' + what);
     try {
       const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
-      if (window.__ytvToast) window.__ytvToast('멈춤 ' + t.toFixed(0) + '초 · ' + what + ' · 버퍼 ' + num(a) + ' · 상태 ' + v.readyState + (q ? ' · 버림 ' + q.droppedVideoFrames : ''));
+      if (window.__ytvToast) window.__ytvToast('멈춤 ' + t.toFixed(0) + '초 · ' + what + ' · 버퍼 ' + num(a) + ' · 상태 ' + v.readyState + (q ? ' · 버림 ' + q.droppedVideoFrames : '') + (a < 1 && doneAt ? ' · 받음 ' + doneAt.filter((x) => x > Date.now() - 7000).length : ''));
     } catch (_) { /* diagnostics only */ }
   };
   const play = (v) => { const p = v.play(); if (p && p.catch) p.catch(() => {}); };
   const replayAt = (v, to) => { v.pause(); v.currentTime = to; play(v); };
-  const fresh = (t, now) => ({ t: t, a: 0, moved: now, grew: now, acted: 0, step: 0, asks: 0, kicks: 0, okSince: now, dry: [], wasDry: false, hold: null, noHold: 0, jumping: 0 });
+  const fresh = (t, now) => ({ t: t, a: 0, moved: now, grew: now, acted: 0, step: 0, asks: 0, kicks: 0, okSince: now, dry: [], wasDry: false, hold: null, noHold: 0, jumping: 0, gaveUp: false });
 
   const check = (v, w, now) => {
     const t = v.currentTime || 0;
@@ -495,7 +565,7 @@
     if (Math.abs(t - w.t) >= 0.05) {   // it moves
       const stood = now - w.moved;
       w.t = t; w.a = a; w.moved = w.grew = now;
-      if (now - w.okSince > 15000) { w.step = 0; w.asks = 0; w.kicks = 0; }
+      if (now - w.okSince > 15000) { w.step = 0; w.asks = 0; w.kicks = 0; w.gaveUp = false; }
       if (w.wasDry) {
         w.wasDry = false;
         w.dry = w.dry.filter((x) => now - x < 180000);
@@ -532,7 +602,13 @@
 
     // Seeking back or forward by a little does not help here: the player keeps waiting for the same dead download.
     // Jumping far away makes it drop that download; coming back makes it ask for the piece anew.
-    if (now - Math.max(w.moved, w.grew, w.acted) < ASK_AGAIN_MS * Math.pow(2, Math.min(w.asks, 2))) return;
+    const idle = now - Math.max(w.moved, w.grew, w.acted);
+    if (w.asks && !w.gaveUp && isFinite(v.duration) && idle >= RELOAD_MS) {
+      if (reload(v, t)) { w.jumping = now + 15000; return; }
+      w.gaveUp = true;
+      tell(v, t, a, '새로 불러와도 이 부분이 안 와요');
+    }
+    if (idle < ASK_AGAIN_MS * Math.pow(2, Math.min(w.asks, 2))) return;
     w.acted = now; w.asks++;
     tell(v, t, a, '인터넷에서 안 옴, 다시 요청 ' + w.asks);
     if (!isFinite(v.duration)) return;   // live
@@ -547,6 +623,7 @@
   setInterval(() => {
     try { retryIfBroken(); } catch (_) { /* page gone */ }
     const now = Date.now();
+    try { if (back) goBack(now); } catch (_) { /* not ready */ }
     for (const v of document.querySelectorAll('video')) {
       let w = watch.get(v);
       if (!w) { w = fresh(v.currentTime || 0, now); watch.set(v, w); }
