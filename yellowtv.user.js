@@ -423,6 +423,39 @@
   if (window.__yellowtvUnfreeze) return;
   window.__yellowtvUnfreeze = true;
   const log = (m) => { try { console.log('[yellowtv-media] ' + location.hostname + ' ' + m); } catch (_) { /* no console */ } };
+  // Keep downloading well ahead while the video plays, and do not hoard what was already watched (hls.js keeps ALL of it by
+  // default, which fills the memory of a weak TV box). These are ordinary settings of the hls.js player most sites use.
+  const AHEAD = 90;    // seconds
+  const BEHIND = 30;
+  (function loadAhead() {
+    try {
+      const page = window.wrappedJSObject || window;   // an extension sees the page's own objects through this
+      const bare = (o) => (o && o.wrappedJSObject) || o;
+      const expose = (f) => (typeof exportFunction === 'function' ? exportFunction(f, window) : f);
+      const tune = (c) => {
+        if (!c) return;
+        if (!(c.maxBufferLength >= AHEAD)) c.maxBufferLength = AHEAD;
+        if (!(c.maxMaxBufferLength >= AHEAD)) c.maxMaxBufferLength = AHEAD;
+        if (!(c.backBufferLength <= BEHIND)) c.backBufferLength = BEHIND;
+      };
+      const patch = (H) => {
+        const load = H && H.prototype && H.prototype.loadSource;
+        if (typeof load !== 'function') return;
+        H.prototype.loadSource = expose(function (url) {
+          const me = bare(this);
+          try { tune(me.config); log('load ahead ' + me.config.maxBufferLength + 's'); } catch (_) { /* unknown version */ }
+          return load.call(me, url);
+        });
+      };
+      let Hls = bare(page.Hls);
+      if (Hls) { patch(Hls); return; }
+      Object.defineProperty(page, 'Hls', {
+        configurable: true, enumerable: true,
+        get: expose(() => Hls),
+        set: expose((v) => { Hls = bare(v); try { patch(Hls); } catch (_) { /* not hls.js */ } }),
+      });
+    } catch (_) { /* locked page */ }
+  })();
   const watch = new WeakMap();
   // the site's player gives up with "영상을 불러오지 못했습니다 ... 다시 시도" (e.g. bufferAppendError): press retry and come back to where it was
   let lastGood = 0;
