@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         yellowtv auto-skip
 // @namespace    https://github.com/alrti112-cmyk/yellowtv-releases
-// @version      2026.12.26
+// @version      2026.12.29
 // @description  Clicks skip/close buttons on overlays and ads, hides ad banners. Same engine as the yellowtv app.
 // @match        *://*/*
 // @run-at       document-start
@@ -456,6 +456,19 @@
       });
     } catch (_) { /* locked page */ }
   })();
+  if (!window.__ytvToast) {   // yellowtv Fx brings its own (wheel.js)
+    window.__ytvToast = (msg) => {
+      let t = document.getElementById('__ytv_toast');
+      if (!t) {
+        t = document.createElement('div'); t.id = '__ytv_toast';
+        t.style.cssText = 'position:fixed;left:50%;top:12%;transform:translateX(-50%);z-index:2147483647;background:rgba(0,0,0,.8);color:#fff;font:600 20px sans-serif;padding:10px 18px;border-radius:10px;pointer-events:none';
+      }
+      const host = document.fullscreenElement || document.documentElement;   // only this part is drawn in fullscreen
+      if (t.parentNode !== host) host.appendChild(t);
+      t.textContent = msg; t.style.display = 'block';
+      clearTimeout(t._h); t._h = setTimeout(() => { t.style.display = 'none'; }, 1800);
+    };
+  }
   const watch = new WeakMap();
   // the site's player gives up with "영상을 불러오지 못했습니다 ... 다시 시도" (e.g. bufferAppendError): press retry and come back to where it was
   let lastGood = 0;
@@ -502,7 +515,7 @@
   const RESERVE_MAX_MS = 25000;
   const RELOAD_MS = 8000;       // asked again and still nothing
   const num = (x) => x.toFixed(1);
-  const toast = (m) => { if (window.__ytvToast) window.__ytvToast(m); };
+  const toast = (m) => { try { window.__ytvToast(m); } catch (_) { /* no page yet */ } };
   // downloads finished since the picture stopped: 0 = the player is not getting (or not asking for) anything at all
   let doneAt = null;   // stays null where the browser does not tell
   try {
