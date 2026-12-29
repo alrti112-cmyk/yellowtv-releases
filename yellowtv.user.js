@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         yellowtv auto-skip
 // @namespace    https://github.com/alrti112-cmyk/yellowtv-releases
-// @version      2026.10.20
+// @version      2026.12.29
 // @description  Clicks skip/close buttons on overlays and ads, hides ad banners. Same engine as the yellowtv app.
 // @match        *://*/*
 // @run-at       document-start
@@ -415,39 +415,310 @@
   };
 });
 
-// Videos on some sites/devices play ~3 s and then stall (decoder or player hiccup); stepping back a little and playing
-// again gets them going. This does that by itself. In the Android app, after repeated freezes it first offers the
-// stream to the native player (YellowTVNative.stalled -> true = the app takes over). Works in userscripts too.
+// Videos that stop by themselves: find out why (no data / data but not moving) and get them going again.
+// In the Android app, after repeated freezes the stream is first offered to the native player
+// (YellowTVNative.stalled -> true = the app takes over). Works in userscripts too.
 (function () {
   'use strict';
   if (window.__yellowtvUnfreeze) return;
   window.__yellowtvUnfreeze = true;
   const log = (m) => { try { console.log('[yellowtv-media] ' + location.hostname + ' ' + m); } catch (_) { /* no console */ } };
+  // Keep downloading well ahead while the video plays, and do not hoard what was already watched (hls.js keeps ALL of it by
+  // default, which fills the memory of a weak TV box). These are ordinary settings of the hls.js player most sites use.
+  const AHEAD = 90;    // seconds
+  const BEHIND = 30;
+  (function loadAhead() {
+    try {
+      const page = window.wrappedJSObject || window;   // an extension sees the page's own objects through this
+      const bare = (o) => (o && o.wrappedJSObject) || o;
+      const expose = (f) => (typeof exportFunction === 'function' ? exportFunction(f, window) : f);
+      const tune = (c) => {
+        if (!c) return;
+        if (!(c.maxBufferLength >= AHEAD)) c.maxBufferLength = AHEAD;
+        if (!(c.maxMaxBufferLength >= AHEAD)) c.maxMaxBufferLength = AHEAD;
+        if (!(c.backBufferLength <= BEHIND)) c.backBufferLength = BEHIND;
+      };
+      const patch = (H) => {
+        const load = H && H.prototype && H.prototype.loadSource;
+        if (typeof load !== 'function') return;
+        H.prototype.loadSource = expose(function (url) {
+          const me = bare(this);
+          try { tune(me.config); log('load ahead ' + me.config.maxBufferLength + 's'); } catch (_) { /* unknown version */ }
+          return load.call(me, url);
+        });
+      };
+      let Hls = bare(page.Hls);
+      if (Hls) { patch(Hls); return; }
+      Object.defineProperty(page, 'Hls', {
+        configurable: true, enumerable: true,
+        get: expose(() => Hls),
+        set: expose((v) => { Hls = bare(v); try { patch(Hls); } catch (_) { /* not hls.js */ } }),
+      });
+    } catch (_) { /* locked page */ }
+  })();
+  if (!window.__ytvToast) {   // yellowtv Fx brings its own (wheel.js)
+    window.__ytvToast = (msg) => {
+      let t = document.getElementById('__ytv_toast');
+      if (!t) {
+        t = document.createElement('div'); t.id = '__ytv_toast';
+        t.style.cssText = 'position:fixed;left:50%;top:12%;transform:translateX(-50%);z-index:2147483647;background:rgba(0,0,0,.8);color:#fff;font:600 20px sans-serif;padding:10px 18px;border-radius:10px;pointer-events:none';
+      }
+      const host = document.fullscreenElement || document.documentElement;   // only this part is drawn in fullscreen
+      if (t.parentNode !== host) host.appendChild(t);
+      t.textContent = msg; t.style.display = 'block';
+      clearTimeout(t._h); t._h = setTimeout(() => { t.style.display = 'none'; }, 1800);
+    };
+  }
   const watch = new WeakMap();
+  // the site's player gives up with "영상을 불러오지 못했습니다 ... 다시 시도" (e.g. bufferAppendError): press retry and come back to where it was
+  let lastGood = 0;
+  let resumeAt = 0;
+  let resumeUntil = 0;
+  let retries = 0;
+  let retryAt = 0;
+  let lastLen = 0;
+  let textAt = 0;
+  const retryIfBroken = () => {
+    // reading the page's text makes the browser lay it out: never while a video plays, and not often (weak TV boxes)
+    if (Date.now() - textAt < 2000) return;
+    if ([...document.querySelectorAll('video')].some((v) => !v.paused && !v.ended && v.readyState >= 3)) return;
+    textAt = Date.now();
+    const txt = document.body && document.body.innerText || '';
+    // "재생 시간이 만료되었습니다. 페이지를 새로고침해 주세요.": the site's play address ran out, only a new page gets a new one
+    if (/만료[\s\S]{0,30}새로\s*고침/.test(txt) && (back || lastGood > 5)) {
+      if (Date.now() - retryAt < 25000) return;
+      retryAt = Date.now();
+      reload(back ? back.stop : lastGood, back ? back.d : lastLen);
+      return;
+    }
+    if (Date.now() - retryAt < 6000 || retries >= 8) return;
+    if (txt.indexOf('불러오지 못했') < 0) return;
+    const btn = [...document.querySelectorAll('button,a,[role=button],div,span')].find((e) => {
+      const t = (e.textContent || '').trim();
+      return t.length <= 8 && /다시\s*시도/.test(t) && e.getBoundingClientRect().width > 0;
+    });
+    if (!btn) return;
+    retryAt = Date.now(); retries++;
+    if (lastGood > 5) { resumeAt = lastGood - 2; resumeUntil = Date.now() + 60000; }
+    log('player error screen: retry ' + retries + ', resume at ' + resumeAt.toFixed(0));
+    btn.click();
+  };
+  // ---- freeze handling: what to do depends on WHY it froze ----
+  //  data is there but it does not move -> the player/decoder is stuck: nudge, replay, then step over the spot
+  //  no data ahead                      -> wait; when nothing arrives for long, make the player ask again; when that
+  //                                        does not help (player gave up / address expired) load the player anew
+  //  the network keeps running dry      -> collect a reserve once instead of stopping every few seconds
+  const STUCK_MS = 2500;        // data ahead, not moving
+  const GAP_MS = 3500;          // between two attempts, so one can take effect
+  const ASK_AGAIN_MS = 7000;    // no new data: doubles every time (asking again restarts the piece being downloaded)
+  const RESERVE = 10;           // seconds to collect
+  const RESERVE_MAX_MS = 25000;
+  const RELOAD_MS = 8000;       // asked again and still nothing
+  const num = (x) => x.toFixed(1);
+  const toast = (m) => { try { window.__ytvToast(m); } catch (_) { /* no page yet */ } };
+  // downloads finished since the picture stopped: 0 = the player is not getting (or not asking for) anything at all
+  let doneAt = null;   // stays null where the browser does not tell
+  try {
+    new PerformanceObserver((l) => { const n = l.getEntries().length; doneAt = (doneAt || []).concat(Array(n).fill(Date.now())).slice(-50); }).observe({ entryTypes: ['resource'] });
+  } catch (_) { /* old engine */ }
+
+  // ---- loading the player anew, and going on where it stopped ----
+  // The site's play address is only good for a while, and the player's frame keeps the old one: the WHOLE page is loaded
+  // anew. The top page keeps the note too, because the new player frame may come from another host.
+  const KEY = '__ytvResume';
+  const TOP = window === window.top;
+  const FRESH = 180000;
+  const read = () => { try { return JSON.parse(sessionStorage.getItem(KEY)); } catch (_) { return null; } };
+  const write = (o) => { try { sessionStorage.setItem(KEY, JSON.stringify(o)); } catch (_) { /* no storage in this frame */ } };
+  const usable = (o) => !!o && typeof o.t === 'number' && typeof o.d === 'number' && Date.now() - o.at < FRESH;
+  let note = read();
+  let back = null;
+  let backFs = false;
+  const adopt = (o) => { note = o; if (!o.done) { back = o; backFs = !!o.fs; } };
+  if (usable(note)) adopt(note); else note = null;
+  // Not location.reload(): Firefox then opens the frames inside with their OLD address again (the expired one).
+  // Opening the page's own address does not, but may take the page from the cache, so fetch a new copy into it first.
+  const openAnew = () => {
+    const url = location.href.split('#')[0];
+    let gone = false;
+    const go = () => { if (!gone) { gone = true; location.replace(url); } };
+    setTimeout(go, 6000);
+    try {
+      const f = typeof content !== 'undefined' && content && content.fetch ? content.fetch.bind(content) : window.fetch.bind(window);   // the page's own fetch (same cache)
+      f(url, { cache: 'reload', credentials: 'include' }).then((x) => x.text()).then(go, go);
+    } catch (_) { go(); }
+  };
+  const topReload = (o) => {
+    write(o);
+    let last = 0;
+    try { last = +sessionStorage.getItem(KEY + 'Top') || 0; sessionStorage.setItem(KEY + 'Top', String(Date.now())); } catch (_) { return; }
+    if (Date.now() - last > 10000) openAnew();
+  };
+  const reload = (t, d) => {   // -> false: gave up
+    const again = usable(note) && Math.abs(note.stop - t) < 20 ? note.n : 0;
+    if (again >= 3) return false;
+    // third time at the same spot: that piece itself is missing, go on behind it
+    const o = { stop: t, t: again === 2 ? t + 12 : Math.max(0, t - 1), d: d, n: again + 1, at: Date.now(), fs: backFs || !!document.fullscreenElement };
+    note = o; write(o);
+    toast('영상을 새로 불러와서 이어 틀게요 (' + o.n + '/3)');
+    log('reload ' + o.n + ' at ' + num(t));
+    setTimeout(() => { if (TOP) topReload(o); else window.top.postMessage({ __ytvReload: o }, '*'); }, 700);
+    return true;
+  };
+  window.addEventListener('message', (e) => {
+    const m = e.data;
+    if (!m || typeof m !== 'object' || e.source === window) return;
+    if (TOP) {
+      if (usable(m.__ytvReload)) topReload(m.__ytvReload);
+      else if (m.__ytvWant && usable(read()) && !read().done && e.source) e.source.postMessage({ __ytvBack: read() }, '*');
+      else if (m.__ytvDone && read()) write(Object.assign(read(), { done: 1 }));
+    } else if (m.__ytvBack && e.source === window.top && usable(m.__ytvBack) && (!note || note.at < m.__ytvBack.at)) adopt(m.__ytvBack);
+  });
+  if (!TOP) { try { window.top.postMessage({ __ytvWant: 1 }, '*'); } catch (_) { /* gone */ } }
+  const goBack = (now) => {
+    if (now - back.at > FRESH) { back = null; return; }
+    for (const v of document.querySelectorAll('video')) {
+      if (v.readyState < 1 || !(Math.abs(v.duration - back.d) < 3)) continue;   // not loaded yet, or an ad
+      if (Math.abs(v.currentTime - back.t) > 5) v.currentTime = back.t;
+      back = null; note.done = 1; write(note);
+      if (!TOP) window.top.postMessage({ __ytvDone: 1 }, '*');
+      play(v);
+      const ask = () => {
+        let shown = 0;
+        const remind = setInterval(() => {   // a note fades after ~2 s: keep it up for a while
+          if (++shown > 10) { clearInterval(remind); return; }
+          toast(v.paused ? '화면을 한 번 누르면 이어서 나와요' : '화면을 한 번 누르면 전체화면으로 돌아가요');
+        }, 1000);
+        const tap = (e) => {   // a real tap may start sound and fullscreen; the player must not take it as "pause"
+          const r = v.getBoundingClientRect();
+          if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) return;
+          document.removeEventListener('click', tap, true); clearInterval(remind);
+          if (!v.paused && !backFs) return;
+          e.preventDefault(); e.stopImmediatePropagation();
+          play(v);
+          if (backFs && window.__ytvFullscreen) window.__ytvFullscreen(v);
+          backFs = false;
+        };
+        document.addEventListener('click', tap, true);
+        setTimeout(() => { document.removeEventListener('click', tap, true); backFs = false; }, 60000);
+      };
+      setTimeout(() => { if (v.paused || backFs) ask(); }, 1200);   // sound without a tap may be refused
+      return;
+    }
+  };
+  const aheadOf = (v, t) => {
+    for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= t + 0.1 && v.buffered.end(i) > t) return v.buffered.end(i) - t;
+    return 0;
+  };
+  // a small hole right after the playable part: the start of the next part
+  const nextPart = (v, t) => {
+    for (let i = 0; i < v.buffered.length; i++) { const s = v.buffered.start(i); if (s > t + 0.1 && s < t + 3) return s; }
+    return 0;
+  };
+  const tell = (v, t, a, what) => {
+    log('video FROZEN at ' + num(t) + ' ahead=' + num(a) + ' ready=' + v.readyState + ': ' + what);
+    try {
+      const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
+      if (window.__ytvToast) window.__ytvToast('멈춤 ' + t.toFixed(0) + '초 · ' + what + ' · 버퍼 ' + num(a) + ' · 상태 ' + v.readyState + (q ? ' · 버림 ' + q.droppedVideoFrames : '') + (a < 1 && doneAt ? ' · 받음 ' + doneAt.filter((x) => x > Date.now() - 7000).length : ''));
+    } catch (_) { /* diagnostics only */ }
+  };
+  const play = (v) => { const p = v.play(); if (p && p.catch) p.catch(() => {}); };
+  const replayAt = (v, to) => { v.pause(); v.currentTime = to; play(v); };
+  const fresh = (t, now) => ({ t: t, a: 0, moved: now, grew: now, acted: 0, step: 0, asks: 0, kicks: 0, okSince: now, dry: [], wasDry: false, hold: null, noHold: 0, jumping: 0, gaveUp: false });
+
+  const check = (v, w, now) => {
+    const t = v.currentTime || 0;
+    const a = aheadOf(v, t);
+    if (now < w.jumping) return;
+
+    if (w.hold) {
+      if (a > w.hold.a + 0.05) { w.hold.a = a; w.hold.grew = now; }
+      const user = !v.paused || Math.abs(t - w.hold.t) > 0.5;   // someone pressed play or moved the slider
+      if (user) w.noHold = now + 60000;
+      if (user || a >= RESERVE || now - w.hold.at > RESERVE_MAX_MS || now - w.hold.grew > 9000 || v.duration - t - a < 1) {
+        w.hold = null; w.t = t; w.a = a; w.moved = w.grew = w.okSince = now;
+        if (!user) play(v);
+      } else if (window.__ytvToast) window.__ytvToast('끊김 방지: 미리 받는 중 ' + a.toFixed(0) + '/' + RESERVE + '초');
+      return;
+    }
+
+    if (v.paused || v.ended || t <= 0.5 || (isFinite(v.duration) && v.duration - t < 1)) { w.t = t; w.a = a; w.moved = w.grew = w.okSince = now; w.wasDry = false; return; }
+
+    if (Math.abs(t - w.t) >= 0.05) {   // it moves
+      const stood = now - w.moved;
+      w.t = t; w.a = a; w.moved = w.grew = now;
+      if (now - w.okSince > 15000) { w.step = 0; w.asks = 0; w.kicks = 0; w.gaveUp = false; }
+      if (w.wasDry) {
+        w.wasDry = false;
+        w.dry = w.dry.filter((x) => now - x < 180000);
+        if (stood >= 1500) w.dry.push(now);   // shorter ones are not worth a longer stop
+        if (stood >= 1500 && w.dry.length >= 2 && a < RESERVE - 2 && now > w.noHold) { v.pause(); w.hold = { t: t, a: a, at: now, grew: now }; }
+      }
+      return;
+    }
+
+    if (a > w.a + 0.05) w.grew = now;
+    w.a = a;
+    const hole = a < 1 ? nextPart(v, t) : 0;
+    if (a < 1 && !hole) w.wasDry = true;
+    const still = now - w.moved;
+    if (still < 1500) return;
+    w.okSince = now;
+    if (now - w.acted < GAP_MS) return;
+
+    if (a >= 1 || hole) {
+      if (now - Math.max(w.moved, w.grew) < STUCK_MS) return;   // data just came in: it may start by itself
+      w.acted = now; w.kicks++;
+      if (w.kicks >= 3) {
+        try { if (window.YellowTVNative && YellowTVNative.stalled && YellowTVNative.stalled(t)) return; } catch (_) { /* not in the app */ }
+      }
+      if (hole) { tell(v, t, a, '빈 구간 넘기기'); replayAt(v, hole + 0.05); return; }
+      if (w.step === 0 && v.readyState >= 3) w.step = 1;   // looks playable yet stands still: only a replay helps there
+      const s = w.step++;
+      if (s === 0) { tell(v, t, a, '받았는데 안 나감, 살짝 밀기'); v.currentTime = t + 0.1; }
+      else if (s === 1) { tell(v, t, a, '받았는데 안 나감, 되감아 재생'); replayAt(v, Math.max(0, t - 3)); }
+      else if (s === 2) { tell(v, t, a, '받았는데 안 나감, 0.5초 넘기기'); replayAt(v, t + 0.5); }
+      else { const d = Math.min(10, 2 * (s - 1)); tell(v, t, a, '받았는데 안 나감, ' + d + '초 넘기기'); replayAt(v, t + d); }
+      return;
+    }
+
+    // Seeking back or forward by a little does not help here: the player keeps waiting for the same dead download.
+    // Jumping far away makes it drop that download; coming back makes it ask for the piece anew.
+    const idle = now - Math.max(w.moved, w.grew, w.acted);
+    if (w.asks && !w.gaveUp && isFinite(v.duration) && idle >= RELOAD_MS) {
+      if (reload(t, v.duration)) { w.jumping = now + 15000; return; }
+      w.gaveUp = true;
+      tell(v, t, a, '새로 불러와도 이 부분이 안 와요');
+    }
+    if (idle < ASK_AGAIN_MS * Math.pow(2, Math.min(w.asks, 2))) return;
+    w.acted = now; w.asks++;
+    tell(v, t, a, '인터넷에서 안 옴, 다시 요청 ' + w.asks);
+    if (!isFinite(v.duration)) return;   // live
+    // it must be a place that is not downloaded yet and not in the same piece, or the player sees no reason to drop anything
+    const away = [t + 90, t + 45, t + 20, t - 60, t - 120, t - 300, 0].find((x) => x >= 0 && x < v.duration - 1 && Math.abs(x - t) >= 15 && !aheadOf(v, x));
+    if (away === undefined) { replayAt(v, Math.max(0, t - 3)); return; }
+    w.jumping = now + 1500;
+    v.currentTime = away;
+    setTimeout(() => { try { v.currentTime = t; play(v); } catch (_) { /* gone */ } }, 500);
+  };
+
   setInterval(() => {
+    try { retryIfBroken(); } catch (_) { /* page gone */ }
+    const now = Date.now();
+    try { if (back) goBack(now); } catch (_) { /* not ready */ }
     for (const v of document.querySelectorAll('video')) {
       let w = watch.get(v);
-      if (!w) { w = { t: -1, n: 0, ok: 0, kicks: 0, last: 0 }; watch.set(v, w); }
-      const t = v.currentTime || 0;
-      const running = !v.paused && !v.ended && !v.seeking && t > 0.5;
-      if (running && Math.abs(t - w.t) < 0.05) { w.n++; w.ok = 0; }
-      else { w.n = 0; if (running && ++w.ok >= 15) w.kicks = 0; }
-      w.t = t;
-      if (w.n >= 3 && Date.now() - w.last > 3500) {
-        w.last = Date.now();
-        w.n = 0;
-        w.kicks++;
-        log('video FROZEN at ' + t.toFixed(1) + ' (kick ' + w.kicks + ')');
-        let handled = false;
-        if (w.kicks >= 3) {
-          try { if (window.YellowTVNative && YellowTVNative.stalled) handled = !!YellowTVNative.stalled(t); } catch (_) { /* not in the app */ }
+      if (!w) { w = fresh(v.currentTime || 0, now); watch.set(v, w); }
+      if (now >= w.jumping) {
+        if (resumeAt && now < resumeUntil && v.readyState >= 1 && v.currentTime < resumeAt - 3 && v.duration > resumeAt) {
+          try { v.currentTime = resumeAt; } catch (_) { /* not seekable yet */ }
+          resumeAt = 0;
         }
-        if (!handled) {
-          try { v.pause(); v.currentTime = Math.max(0, t - 3); const pr = v.play(); if (pr && pr.catch) pr.catch(() => {}); } catch (_) { /* gone */ }
-        }
+        if (!v.paused && v.currentTime > 5) { lastGood = v.currentTime; lastLen = v.duration; if (retries && v.currentTime > 10) retries = 0; }
       }
+      try { check(v, w, now); } catch (_) { /* gone */ }
     }
-  }, 1000);
+  }, 500);
 })();
 
 // Picks the per-site config (same rules/sites.json as the desktop app) and starts the engine.
